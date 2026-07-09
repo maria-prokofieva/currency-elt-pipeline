@@ -1,5 +1,5 @@
 from airflow import DAG
-from datetime import datetime
+from datetime import datetime, date
 from airflow.providers.http.operators.http import HttpOperator
 from airflow.providers.standard.operators.python import PythonOperator
 from airflow.providers.amazon.aws.hooks.s3 import S3Hook
@@ -7,6 +7,7 @@ import xmltodict
 import pyarrow as pa
 import pyarrow.parquet as pq
 from airflow.providers.postgres.hooks.postgres import PostgresHook
+
 
 
 def save_rates_to_minio(ti):
@@ -76,8 +77,16 @@ def load_parquet_to_postgres():
                 row["Name"],
                 row["Value"],
                 row["VunitRate"],
+                date.today(),
             )
         )
+    
+    pg_hook = PostgresHook(postgres_conn_id="postgres_local")
+
+    pg_hook.insert_rows(
+        table="currency_rates",
+        rows=pg_rows
+    )
 
 with DAG(
     dag_id="cbr_currency_rates_to_minio_dag",
@@ -116,4 +125,6 @@ with DAG(
     )
 
     task_1 >> task_2 >> task_3 >> task_4 >> task_5
+
+
 
