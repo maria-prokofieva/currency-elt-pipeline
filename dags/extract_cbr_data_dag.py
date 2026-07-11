@@ -7,6 +7,7 @@ import xmltodict
 import pyarrow as pa
 import pyarrow.parquet as pq
 from airflow.providers.postgres.hooks.postgres import PostgresHook
+from airflow.providers.standard.operators.branch import BranchPythonOperator
 
 
 
@@ -19,6 +20,19 @@ def save_rates_to_minio(ti):
         key="raw/rates.xml",
         replace=True
     )
+
+def check_currency_date(ti):
+    xml_data = ti.xcom_pull(task_ids="get_rates_task")
+    data = xmltodict.parse(xml_data)
+    xml_date = data["ValCurs"]["@Date"]
+    expected_date = ""
+    if xml_date == expected_date:
+        return "save_rates_to_minio_task"
+    else:
+        return "notify_incorrect_currency_date_task"
+
+def notify_incorrect_currency_date():
+    print("The current exchange date does not match the expected one")
 
 def convert_xml_to_parquet():
     hook = S3Hook(aws_conn_id="minio_conn")
@@ -89,42 +103,56 @@ def load_parquet_to_postgres():
     )
 
 with DAG(
-    dag_id="cbr_currency_rates_to_minio_dag",
-    start_date=datetime(2026, 1, 13),
-    schedule=None,
-    catchup=False,
+    dag_id="cbr_currency_rates_to_postgres_dag",
+    start_date=datetime(2021, 1, 1),
+    schedule="@daily",
+    catchup=True,
 )as dag:
 
-    task_1 = HttpOperator (
+    task_get_rates_task = HttpOperator (
         task_id="get_rates_task",
         http_conn_id="cbr_api",
         method="GET",
         endpoint="scripts/XML_daily.asp",
-        data={"date_req": "03/03/2026"},
+        data={"date_req": "{{logical_date.strftime("%d/%m/%Y")}}"},
         log_response=True
-    )
+    ) 
 
-    task_2 = PythonOperator(
+    task_save_rates_to_minio = PythonOperator(
         task_id="save_rates_to_minio_task",
         python_callable=save_rates_to_minio
     )
 
-    task_3 = PythonOperator(
+    task_xml_to_parquet = PythonOperator(
         task_id="xml_to_parquet_task",
-        python_callable= convert_xml_to_parquet
+        python_callable=convert_xml_to_parquet
     )
 
-    task_4 = PythonOperator(
+    task_save_parquet_to_minio = PythonOperator(
         task_id="save_parquet_to_minio_task",
         python_callable=save_parquet_to_minio
     )
 
-    task_5 = PythonOperator(
+    task_parquet_to_postgres = PythonOperator(
         task_id="parquet_to_postgres_task",
         python_callable=load_parquet_to_postgres
     )
 
-    task_1 >> task_2 >> task_3 >> task_4 >> task_5
+    task_check_currency_date = BranchPythonOperator(
+        task_id="check_currency_date_task",
+        python_callable=check_currency_date
+    )
 
+    task_notify_incorrect_currency_date = PythonOperator(
+        task_id="notify_incorrect_currency_date_task",
+        python_callable=notify_incorrect_currency_date
+    )
 
+    task_get_rates_task >> task_check_currency_date
 
+    task_check_currency_date >>[
+        task_notify_incorrect_currency_date,
+        task_save_rates_to_minio
+    ]
+
+    task_save_rates_to_minio >> task_xml_to_parquet >> task_save_parquet_to_minio >> task_parquet_to_postgres 
