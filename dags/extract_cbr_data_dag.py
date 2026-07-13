@@ -1,13 +1,13 @@
 from airflow import DAG
 from datetime import datetime, date
 from airflow.providers.http.operators.http import HttpOperator
-from airflow.providers.standard.operators.python import PythonOperator
+from airflow.providers.standard.operators.python import PythonOperator, BranchPythonOperator
 from airflow.providers.amazon.aws.hooks.s3 import S3Hook
 import xmltodict
 import pyarrow as pa
 import pyarrow.parquet as pq
 from airflow.providers.postgres.hooks.postgres import PostgresHook
-from airflow.providers.standard.operators.branch import BranchPythonOperator
+
 
 
 
@@ -21,11 +21,11 @@ def save_rates_to_minio(ti):
         replace=True
     )
 
-def check_currency_date(ti):
+def check_currency_date(ti, logical_date):
     xml_data = ti.xcom_pull(task_ids="get_rates_task")
     data = xmltodict.parse(xml_data)
     xml_date = data["ValCurs"]["@Date"]
-    expected_date = ""
+    expected_date = logical_date.strftime("%d.%m.%Y")
     if xml_date == expected_date:
         return "save_rates_to_minio_task"
     else:
@@ -41,6 +41,11 @@ def convert_xml_to_parquet():
         key="raw/rates.xml"
     )
     data = xmltodict.parse(raw_data)
+
+    date_string = data["ValCurs"]["@Date"]
+    dt = datetime.strptime(date_string, "%d.%m.%Y")
+    currency_date = dt.date()
+
     valutes = data['ValCurs']['Valute']
     
     for v in valutes:
@@ -50,6 +55,7 @@ def convert_xml_to_parquet():
         v["Nominal"] = int(v["Nominal"])
         v["Value"] = float(v["Value"].replace(',','.'))
         v["VunitRate"] = float(v["VunitRate"].replace(',','.'))
+        v["currency_date"] = currency_date
 
     table = pa.Table.from_pylist(valutes)
     pq.write_table(table, "/tmp/currency.parquet")
@@ -91,9 +97,11 @@ def load_parquet_to_postgres():
                 row["Name"],
                 row["Value"],
                 row["VunitRate"],
-                date.today(),
+                row["currency_date"],
             )
         )
+
+    print(rows[0])
     
     pg_hook = PostgresHook(postgres_conn_id="postgres_local")
 
@@ -114,7 +122,7 @@ with DAG(
         http_conn_id="cbr_api",
         method="GET",
         endpoint="scripts/XML_daily.asp",
-        data={"date_req": "{{logical_date.strftime("%d/%m/%Y")}}"},
+        data={"date_req": "{{ logical_date.strftime('%d/%m/%Y') }}"},
         log_response=True
     ) 
 
